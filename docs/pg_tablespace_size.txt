@@ -1,0 +1,126 @@
+================================================================================
+ PostgreSQL 테이블스페이스 사이즈 확인 쿼리 모음
+================================================================================
+
+--------------------------------------------------------------------------------
+1. 기본 — 테이블스페이스별 사용량
+--------------------------------------------------------------------------------
+SELECT spcname AS 테이블스페이스,
+       pg_size_pretty(pg_tablespace_size(spcname)) AS 사용량,
+       pg_tablespace_location(oid) AS 경로
+FROM pg_tablespace
+ORDER BY pg_tablespace_size(spcname) DESC;
+
+-- 결과 예:
+--  테이블스페이스 | 사용량  | 경로
+-- ---------------+---------+------------------------------------------
+--  pg_default    | 1200 MB |                  <- 빈 경로 = $PGDATA 기본위치
+--  flopi_ts      | 350 MB  | /data/laiwas/postgresql/tablespace/flopi_ts
+--  pg_global     | 580 kB  |
+
+--------------------------------------------------------------------------------
+2. psql 메타명령
+--------------------------------------------------------------------------------
+\db+          -- 목록 + Size 열 포함
+
+--------------------------------------------------------------------------------
+3. 특정 테이블스페이스 하나만
+--------------------------------------------------------------------------------
+SELECT pg_size_pretty(pg_tablespace_size('flopi_ts'));
+
+--------------------------------------------------------------------------------
+4. 심화 — 그 안에서 뭐가 큰지 (객체별 크기 상위 20)
+--------------------------------------------------------------------------------
+SELECT c.relname AS 객체,
+       c.relkind AS 종류,       -- r=테이블, i=인덱스
+       pg_size_pretty(pg_total_relation_size(c.oid)) AS 크기
+FROM pg_class c
+JOIN pg_tablespace t ON t.oid = c.reltablespace
+WHERE t.spcname = 'flopi_ts'
+ORDER BY pg_total_relation_size(c.oid) DESC
+LIMIT 20;
+
+[주의] 위 쿼리는 reltablespace 가 명시된 객체만 잡는다.
+       DB 기본 테이블스페이스에 생성된 객체는 reltablespace=0 이므로,
+       DB 기본이 flopi_ts 인 경우에는 WHERE c.reltablespace = 0 으로 조회.
+
+--------------------------------------------------------------------------------
+5. 디스크(파일시스템) 관점 — 남은 공간까지 (셸)
+--------------------------------------------------------------------------------
+df -h /data/laiwas/postgresql/tablespace/flopi_ts
+
+-- 결과 예:
+-- Filesystem      Size  Used Avail Use%
+-- /dev/sdb1       100G   35G   65G  35%    <- 실제 상한과 여유
+
+--------------------------------------------------------------------------------
+6. 참고 — DB별 크기 (테이블스페이스와 별개 관점)
+--------------------------------------------------------------------------------
+SELECT datname, pg_size_pretty(pg_database_size(datname))
+FROM pg_database ORDER BY pg_database_size(datname) DESC;
+
+--------------------------------------------------------------------------------
+7. 스키마별 크기 구분
+--------------------------------------------------------------------------------
+
+-- 7-1. 스키마별 전체 크기
+SELECT n.nspname AS 스키마,
+       pg_size_pretty(SUM(pg_total_relation_size(c.oid))) AS 크기,
+       COUNT(*) FILTER (WHERE c.relkind = 'r') AS 테이블수
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','i','m','t')            -- 테이블/인덱스/구체화뷰/토스트
+  AND n.nspname NOT LIKE 'pg_%'
+  AND n.nspname <> 'information_schema'
+GROUP BY n.nspname
+ORDER BY SUM(pg_total_relation_size(c.oid)) DESC;
+
+-- 결과 예:
+--  스키마     | 크기    | 테이블수
+-- -----------+---------+---------
+--  flopi_adm | 320 MB  |      12
+--  app       |  28 MB  |       5
+--  public    | 1.2 MB  |       2
+
+-- 7-2. 테이블스페이스 x 스키마 교차 집계
+--      (어느 스키마가 어느 테이블스페이스를 얼마나 쓰는지)
+SELECT COALESCE(t.spcname,
+         (SELECT spcname FROM pg_tablespace
+          WHERE oid = (SELECT dattablespace FROM pg_database
+                       WHERE datname = current_database()))
+       ) AS 테이블스페이스,          -- reltablespace=0 이면 DB 기본값으로 해석
+       n.nspname AS 스키마,
+       pg_size_pretty(SUM(pg_total_relation_size(c.oid))) AS 크기
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+WHERE c.relkind IN ('r','i','m','t')
+  AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'
+GROUP BY 1, 2
+ORDER BY 1, SUM(pg_total_relation_size(c.oid)) DESC;
+
+-- 결과 예:
+--  테이블스페이스 | 스키마     | 크기
+-- ---------------+-----------+--------
+--  flopi_ts      | flopi_adm | 320 MB
+--  flopi_ts      | app       |  28 MB
+--  pg_default    | public    | 1.2 MB
+
+-- 7-3. 특정 스키마 안의 테이블별 크기 (드릴다운)
+SELECT c.relname AS 테이블,
+       pg_size_pretty(pg_total_relation_size(c.oid)) AS 전체크기,
+       pg_size_pretty(pg_relation_size(c.oid))       AS 데이터만,
+       pg_size_pretty(pg_indexes_size(c.oid))        AS 인덱스
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'flopi_adm' AND c.relkind = 'r'
+ORDER BY pg_total_relation_size(c.oid) DESC;
+
+[주의] 스키마는 DB 소속이므로, 위 쿼리들은 "접속한 DB"의 스키마만 집계한다.
+       DB 가 여러 개면 (flopi_db, flopi_app_db 등) 각각 접속해서 실행할 것.
+
+--------------------------------------------------------------------------------
+[참고] PostgreSQL 테이블스페이스에는 크기 제한(쿼터) 설정이 없다.
+       상한을 두려면 전용 파티션에 마운트하는 것이 유일한 방법이며,
+       평시에는 1번 쿼리 + df -h 를 cron 으로 정기 모니터링 권장.
+================================================================================

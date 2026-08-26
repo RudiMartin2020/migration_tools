@@ -38,6 +38,14 @@ def _validate_identifier(name: str) -> None:
         raise ValueError(f"허용되지 않는 식별자: {name!r} (영숫자/언더스코어만)")
 
 
+def _wm_gt(a, b) -> bool:
+    """워터마크 비교. 타입이 다르면(예: PG datetime vs 상태파일 문자열) ISO 문자열로 비교."""
+    try:
+        return a > b
+    except TypeError:
+        return str(a) > str(b)
+
+
 @dataclass
 class TableMeta:
     columns: list[str]
@@ -69,6 +77,32 @@ def _read_meta(scur: sqlite3.Cursor, table: str) -> TableMeta:
     pk = [row[1] for row in pk_rows]
     if not pk:
         raise ValueError(f"PRIMARY KEY가 없어 동기화할 수 없습니다: {table}")
+    return TableMeta(columns=columns, pk=pk, types=types)
+
+
+def _read_meta_pg(scur, schema: str, table: str) -> TableMeta:
+    """원본이 PostgreSQL 일 때: information_schema/pg_index 로 컬럼·타입·PK 조회."""
+    scur.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position",
+        (schema, table),
+    )
+    info = scur.fetchall()
+    if not info:
+        raise ValueError(f"원본 PostgreSQL에 테이블이 존재하지 않습니다: {schema}.{table}")
+    columns = [row[0] for row in info]
+    types = {row[0]: row[1] for row in info}
+
+    scur.execute(
+        "SELECT a.attname FROM pg_index i "
+        "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS x(attnum, ord) ON true "
+        "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = x.attnum "
+        "WHERE i.indrelid = %s::regclass AND i.indisprimary ORDER BY x.ord",
+        (f"{_q(schema)}.{_q(table)}",),
+    )
+    pk = [row[0] for row in scur.fetchall()]
+    if not pk:
+        raise ValueError(f"PRIMARY KEY가 없어 동기화할 수 없습니다: {schema}.{table}")
     return TableMeta(columns=columns, pk=pk, types=types)
 
 
@@ -163,12 +197,18 @@ def _sqlite_type_to_pg(decl: str) -> str:
 
 def _add_missing_columns(
     pcur, schema: str, table: str, missing: list[str],
-    sqlite_types: dict[str, str], dry_run: bool,
+    src_types: dict[str, str], dry_run: bool,
+    type_mapper=_sqlite_type_to_pg,
 ) -> dict[str, str]:
-    """누락 컬럼을 PG에 ALTER ADD COLUMN (nullable, IF NOT EXISTS). dry_run 시 DDL만 로깅."""
+    """누락 컬럼을 PG에 ALTER ADD COLUMN (nullable, IF NOT EXISTS). dry_run 시 DDL만 로깅.
+
+    type_mapper: 원본 선언 타입 → PG 타입 변환기.
+      - SQLite 원본: _sqlite_type_to_pg (기본)
+      - PG 원본: 타입 문자열 그대로 사용
+    """
     added: dict[str, str] = {}
     for col in missing:
-        pg_type = _sqlite_type_to_pg(sqlite_types.get(col, ""))
+        pg_type = type_mapper(src_types.get(col, ""))
         stmt = sql.SQL(
             "ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} " + pg_type
         ).format(tbl=sql.Identifier(schema, table), col=sql.Identifier(col))
@@ -242,17 +282,24 @@ def _build_upsert(
 # 삭제 동기화 (#7)
 # --------------------------------------------------------------------------- #
 def _sync_deletes(
-    sconn: sqlite3.Connection, pcur, settings: Settings,
+    sconn, pcur, settings: Settings,
     table: str, meta: TableMeta, pg_types: dict[str, str],
+    src_ref: str,
 ) -> int:
-    """원본 PK 전체를 temp 테이블로 적재 후 anti-join 으로 PG 잉여행 삭제."""
+    """원본 PK 전체를 temp 테이블로 적재 후 anti-join 으로 PG 잉여행 삭제.
+
+    src_ref: 이미 quoting 된 원본 테이블 참조 (sqlite: "t" / PG: "schema"."t")
+    """
     pk_defs = ", ".join(f"{_q(c)} {pg_types[c]}" for c in meta.pk)
     pk_cols = ", ".join(_q(c) for c in meta.pk)
     pcur.execute(f"CREATE TEMP TABLE _flopi_src_pk ({pk_defs}) ON COMMIT DROP")
 
     pk_conv = [_converter_for(pg_types[c]) for c in meta.pk]
-    scur = sconn.cursor()
-    scur.execute(f"SELECT {pk_cols} FROM {_q(table)}")
+    if isinstance(sconn, sqlite3.Connection):
+        scur = sconn.cursor()
+    else:  # PG 원본 — server-side 커서로 스트리밍
+        scur = sconn.cursor(name="_flopi_src_pk_stream")
+    scur.execute(f"SELECT {pk_cols} FROM {src_ref}")
     copy_sql = f"COPY _flopi_src_pk ({pk_cols}) FROM STDIN"
     with pcur.copy(copy_sql) as cp:
         while True:
@@ -325,12 +372,14 @@ def sync_table(
         raise PermissionError(
             "정리 동기화가 비활성화되어 있습니다 (.env ALLOW_PRUNE=true 필요)"
         )
-    # SQLITE_PATH 는 실제 DB '파일'이어야 한다 (없으면 빈 DB 자동생성 방지)
-    if not os.path.isfile(settings.sqlite_path):
-        raise FileNotFoundError(
-            f"SQLite DB 파일을 찾을 수 없습니다: {settings.sqlite_path} "
-            "(SQLITE_PATH 에 디렉터리가 아닌 파일명까지 포함한 경로를 지정하세요)"
-        )
+    src_is_pg = settings.source_type == "postgres"
+    if not src_is_pg:
+        # SQLITE_PATH 는 실제 DB '파일'이어야 한다 (없으면 빈 DB 자동생성 방지)
+        if not os.path.isfile(settings.sqlite_path):
+            raise FileNotFoundError(
+                f"SQLite DB 파일을 찾을 수 없습니다: {settings.sqlite_path} "
+                "(SQLITE_PATH 에 디렉터리가 아닌 파일명까지 포함한 경로를 지정하세요)"
+            )
 
     read_rows = 0
     affected = 0
@@ -340,11 +389,25 @@ def sync_table(
     added_cols: dict[str, str] = {}
     mode = "incremental" if incremental_col else "full"
 
-    # 원본 SQLite 는 읽기전용으로 연다 (OS/SQLite 레벨에서 쓰기 차단)
-    sconn = sqlite3.connect(f"file:{settings.sqlite_path}?mode=ro", uri=True)
+    # 원본은 항상 읽기전용으로 연다 (원본 무결성 보장)
+    if src_is_pg:
+        sconn = psycopg.connect(
+            settings.src_pg_conninfo,
+            application_name="flopi-sync-src",
+            options="-c default_transaction_read_only=on",
+        )
+        src_ref = f"{_q(settings.src_pg_schema)}.{_q(table)}"   # "schema"."table"
+        ph = "%s"                                                # 파라미터 플레이스홀더
+    else:
+        sconn = sqlite3.connect(f"file:{settings.sqlite_path}?mode=ro", uri=True)
+        src_ref = _q(table)
+        ph = "?"
     try:
         scur = sconn.cursor()
-        meta = _read_meta(scur, table)
+        if src_is_pg:
+            meta = _read_meta_pg(scur, settings.src_pg_schema, table)
+        else:
+            meta = _read_meta(scur, table)
         if incremental_col and incremental_col not in meta.columns:
             raise ValueError(f"증분 기준 컬럼이 테이블에 없습니다: {incremental_col}")
         logger.info("테이블 %s | 컬럼 %d | PK %s | 모드 %s%s",
@@ -372,6 +435,9 @@ def sync_table(
                     added_cols = _add_missing_columns(
                         pcur, settings.pg_schema, table, missing, meta.types,
                         migrate_dry_run,
+                        # PG 원본이면 타입 문자열을 그대로 사용 (이미 PG 타입)
+                        type_mapper=(lambda t: t or "text") if src_is_pg
+                                    else _sqlite_type_to_pg,
                     )
                     if not migrate_dry_run:
                         pg_types = _pg_column_types(pcur, settings.pg_schema, table)  # 재조회
@@ -406,20 +472,24 @@ def sync_table(
                 # 원본에서 PK 가 바뀌어 재등록된 행의 구행이 남아 있으면
                 # 보조 UNIQUE 제약에서 신행 INSERT 와 충돌하므로 먼저 지운다.
                 if prune:
-                    deleted = _sync_deletes(sconn, pcur, settings, table, meta, pg_types)
+                    deleted = _sync_deletes(sconn, pcur, settings, table, meta,
+                                            pg_types, src_ref)
                     logger.info("정리 동기화: %d행 제거", deleted)
 
-                # SQLite SELECT (증분 필터 + 정렬)
+                # 원본 SELECT (증분 필터 + 정렬) — sqlite/PG 공용
                 # 경계값을 '>=' 로 재처리: 같은 시각(초 단위) 행 누락 방지.
                 # upsert 가 멱등이므로 경계 행 재전송은 무해하다.
                 col_list = ", ".join(_q(c) for c in meta.columns)
-                select = f"SELECT {col_list} FROM {_q(table)}"
+                select = f"SELECT {col_list} FROM {src_ref}"
                 params: list = []
                 if incremental_col and last_wm is not None:
-                    select += f" WHERE {_q(incremental_col)} >= ?"
+                    select += f" WHERE {_q(incremental_col)} >= {ph}"
                     params.append(last_wm)
                 if incremental_col:
                     select += f" ORDER BY {_q(incremental_col)}"
+                if src_is_pg:
+                    # server-side 커서로 스트리밍 (대용량 시 메모리 보호)
+                    scur = sconn.cursor(name="_flopi_src_stream")
                 scur.execute(select, params)
 
                 inc_idx = meta.columns.index(incremental_col) if incremental_col else None
@@ -432,7 +502,7 @@ def sync_table(
                     if inc_idx is not None:
                         for r in rows:
                             v = r[inc_idx]
-                            if v is not None and (max_wm is None or v > max_wm):
+                            if v is not None and (max_wm is None or _wm_gt(v, max_wm)):
                                 max_wm = v
                     converted = [_convert_row(r, converters) for r in rows]
                     try:

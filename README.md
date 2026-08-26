@@ -123,7 +123,9 @@ flopi-sync <테이블명>
 ## 설정 (.env)
 | 변수 | 설명 |
 |------|------|
-| `SQLITE_PATH` | SQLite 원본 DB **파일** 경로 (디렉터리 아님, 파일명까지 포함). 파일이 없으면 에러로 중단 |
+| `SOURCE_TYPE` | 원본 DB 종류: `sqlite`(기본) / `postgres`. postgres 면 fdw 링크 없이 접속정보만으로 PG→PG 동기화 |
+| `SQLITE_PATH` | (`SOURCE_TYPE=sqlite`) SQLite 원본 DB **파일** 경로 (디렉터리 아님, 파일명까지 포함). 파일이 없으면 에러로 중단 |
+| `SRC_PG_HOST`/`SRC_PG_PORT`/`SRC_PG_USER`/`SRC_PG_PASSWORD`/`SRC_PG_DB`/`SRC_PG_SCHEMA` | (`SOURCE_TYPE=postgres`) 원본 PostgreSQL 접속정보 |
 | `PG_HOST` / `PG_PORT` | PostgreSQL 호스트 / 포트 |
 | `PG_USER` / `PG_PASSWORD` | 접속 계정 |
 | `PG_DB` | 데이터베이스명 |
@@ -136,8 +138,10 @@ flopi-sync <테이블명>
 | `ADD_COLUMNS` | 원본 신규 컬럼을 PG에 자동 `ALTER ADD COLUMN` 여부 (기본 `false`) |
 
 ## 동작 방식
-1. 원본 SQLite 를 **읽기전용(`mode=ro`)** 으로 열어 `PRAGMA table_info` 로 컬럼·PK 를
-   읽는다. (원본은 어떤 경우에도 변경되지 않음)
+1. 원본을 **읽기전용으로** 열어 컬럼·PK 를 읽는다. (원본은 어떤 경우에도 변경되지 않음)
+   - SQLite: `mode=ro` + `PRAGMA table_info`
+   - PostgreSQL(`SOURCE_TYPE=postgres`): `default_transaction_read_only=on` +
+     `information_schema`/`pg_index`. 대용량은 server-side 커서로 스트리밍.
 2. PG `information_schema` 로 대상 컬럼 타입을 읽어 **안전 변환**한다
    (boolean ← 0/1, bytea ← bytes 등 / 컬럼 누락·테이블 부재 시 사전 차단).
    `--add-columns` 시 원본에만 있는 **신규 컬럼은 `ALTER ADD COLUMN`**(SQLite→PG
